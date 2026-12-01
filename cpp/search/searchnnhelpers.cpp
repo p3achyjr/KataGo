@@ -180,6 +180,12 @@ bool Search::maybeRecomputeExistingNNOutput(
   SearchThread& thread, SearchNode& node, bool isRoot
 ) {
   bool recomputeHappened = false;
+  //REGRETSTUDY: when continuing a search on the same root, keep the root's existing NN output (same symmetries,
+  //same Dirichlet noise draw) so that a continued search is equivalent to one longer search.
+  if(isRoot && studyKeepRootNNOutput && node.getNNOutput() != NULL) {
+    node.nodeAge.store(searchNodeAge,std::memory_order_release);
+    return false;
+  }
   //Right now only the root node currently ever needs to recompute, and only if it's old
   if(isRoot && node.nodeAge.load(std::memory_order_acquire) != searchNodeAge) {
     //See if we're the lucky thread that gets to do the update!

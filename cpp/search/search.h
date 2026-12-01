@@ -118,6 +118,14 @@ struct Search {
   //load it once per playout at the root. A replaced struct is kept in rootFocusToCleanUp and only freed at the end
   //of a search or on destruction, so that a thread that loaded the old pointer can keep using it.
   std::atomic<FocusMoves*> rootFocus;
+  //REGRETSTUDY: forced root move schedule. When studyForcedRootIdx < studyForcedRootSchedule.size(), each root
+  //selection takes the next scheduled move instead of PUCT (counted, weighted visit). Single-search-thread use only.
+  std::vector<Loc> studyForcedRootSchedule;
+  mutable std::atomic<int64_t> studyForcedRootIdx{0};
+  //REGRETSTUDY: if true, resuming a search on an existing root does not recompute the root NN output (no new
+  //symmetries, no new root noise draw).
+  bool studyKeepRootNNOutput = false;
+  double studyGetUtilityFromNN(const NNOutput& nnOutput) const { return getUtilityFromNN(nnOutput); }
   std::mutex rootFocusCleanupMutex;
   std::vector<FocusMoves*> rootFocusToCleanUp;
 

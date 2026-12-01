@@ -424,7 +424,17 @@ void Search::selectBestChildToDescend(
   //weightless and uncounted playout.
   bool focusPlayout = false;
   Loc focusTarget = Board::NULL_LOC;
-  if(isRoot) {
+  //REGRETSTUDY: forced root schedule reuses the focus-target mechanism, but keeps the visit counted and weighted.
+  bool studyForced = false;
+  if(isRoot && !studyForcedRootSchedule.empty()) {
+    int64_t idx = studyForcedRootIdx.fetch_add(1, std::memory_order_relaxed);
+    if(idx < (int64_t)studyForcedRootSchedule.size()) {
+      focusPlayout = true;
+      focusTarget = studyForcedRootSchedule[idx];
+      studyForced = true;
+    }
+  }
+  if(isRoot && !studyForced) {
     const FocusMoves* focus = rootFocus.load(std::memory_order_acquire);
     if(focus != nullptr && thread.rand.nextDouble() < focus->prob) {
       const std::vector<int>& rootAvoidMoveUntilByLoc = rootPla == P_BLACK ? avoidMoveUntilByLocBlack : avoidMoveUntilByLocWhite;

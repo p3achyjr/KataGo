@@ -1115,6 +1115,7 @@ add_executable(katago
   command/contribute.cpp
   command/dumponnx.cpp
   command/evalsgf.cpp
+  command/regretstudy.cpp
   command/gatekeeper.cpp
   command/genbook.cpp
   command/gputest.cpp

@@ -1207,6 +1207,11 @@ void Search::computeRootValues() {
   );
 
   //Figure out how to set recentScoreCenter
+  //REGRETSTUDY: when resuming a search on the same root, keep the score-utility center fixed (as within one long
+  //search) instead of re-centering on the root's current searched score.
+  const bool studyKeepCenter =
+    studyKeepRootNNOutput && rootNode != NULL && rootNode->stats.visits.load(std::memory_order_acquire) > 0;
+  if(!studyKeepCenter)
   {
     bool foundExpectedScoreFromTree = false;
     double expectedScore = 0.0;
