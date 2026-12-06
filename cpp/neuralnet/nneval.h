@@ -269,6 +269,8 @@ class NNEvaluator {
   uint64_t numBatchesProcessed() const;
   double averageProcessedBatchSize() const;
   uint64_t numCacheHits() const;
+  //REGRETSTUDY: per-thread cache counters (a 1-thread search evaluates in the calling thread)
+  static thread_local uint64_t tlCacheQueries, tlCacheHits, tlSkipCache;
 
   void clearStats();
 

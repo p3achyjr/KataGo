@@ -92,6 +92,8 @@ static int handleSubcommand(const string& subcommand, const vector<string>& args
     return MainCmds::contribute(subArgs);
   else if(subcommand == "flagmatch")
     return MainCmds::flagmatch(subArgs);
+  else if(subcommand == "reuseplay")
+    return MainCmds::reuseplay(subArgs);
   else if(subcommand == "regretstudy")
     return MainCmds::regretstudy(subArgs);
   else if(subcommand == "evalsgf")

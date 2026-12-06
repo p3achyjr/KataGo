@@ -854,3 +854,203 @@ int MainCmds::flagmatch(const vector<string>& args) {
   delete nnEval; NeuralNet::globalCleanup();
   return 0;
 }
+
+// ======================================================================================================================
+// reuseplay: self-play games (one bot plays both colours) WITH tree reuse between moves, as KataGo plays. Measures per
+// move the visits carried over from the previous move's tree, the new visits added, and the NN cache queries / hits /
+// forced (cache-skipping) evaluations made by this move's search. Modes:
+//   static  : maxVisits = U every move (maxVisits counts reused visits, as in KataGo)
+//   dynamic : maxVisits = base; score the root with the flag model; if flagged, continue the same tree to ext.
+// The flag prior is the untempered 1-symmetry raw NN policy at the root (a 1-visit search with -prior-config), as in
+// the study's cached signals; its NN query is excluded from the counters.
+// ======================================================================================================================
+int MainCmds::reuseplay(const vector<string>& args) {
+  Board::initHash();
+  ScoreValue::initTables();
+  Rand seedRand;
+  ConfigParser cfg;
+  string modelFile, searchCfgFile, priorCfgFile, openingsFile, outputFile, flagFile, mode;
+  int numWorkers, uniformVisits, maxMoves, cheapVisits; bool reuse; double cheapProb;
+  try {
+    KataGoCommandLine cmd("Self-play with tree reuse: visit and NN cache accounting");
+    cmd.addConfigFileArg("", "");
+    cmd.addModelFileArg();
+    TCLAP::ValueArg<string> sArg("", "search-config", "Search params (self-play)", true, string(), "FILE");
+    TCLAP::ValueArg<string> pArg("", "prior-config", "Params of the 1-visit prior search (oracle config)", true, string(), "FILE");
+    TCLAP::ValueArg<string> oArg("", "openings", "TSV: id sgfPath turnIdx", true, string(), "FILE");
+    TCLAP::ValueArg<string> outArg("", "output", "Output jsonl, one line per game (appended; done games skipped)", true, string(), "FILE");
+    TCLAP::ValueArg<string> fArg("", "flag-model", "flag model json (dynamic mode)", false, string(), "FILE");
+    TCLAP::ValueArg<string> mdArg("", "mode", "static or dynamic", true, string(), "MODE");
+    TCLAP::ValueArg<int> wArg("", "workers", "Concurrent games", false, 100, "N");
+    TCLAP::ValueArg<int> uArg("", "uniform-visits", "Visits in static mode", false, 1000, "N");
+    TCLAP::ValueArg<int> mArg("", "max-moves", "Score the game after this many moves", false, 700, "N");
+    TCLAP::ValueArg<int> rArg("", "reuse", "1 = keep the subtree between moves (KataGo default), 0 = fresh tree every move", false, 1, "B");
+    cmd.add(sArg); cmd.add(pArg); cmd.add(oArg); cmd.add(outArg); cmd.add(fArg); cmd.add(mdArg); cmd.add(wArg); cmd.add(uArg);
+    TCLAP::ValueArg<double> cpArg("", "cheap-prob", "Self-play playout cap randomisation: prob. of a cheap search (tree kept, no root noise, not recorded); full searches then start from a cleared tree", false, 0.0, "P");
+    TCLAP::ValueArg<int> cvArg("", "cheap-visits", "Visits of a cheap search", false, 350, "N");
+    cmd.add(mArg); cmd.add(rArg); cmd.add(cpArg); cmd.add(cvArg);
+    cmd.parseArgs(args);
+    modelFile = cmd.getModelFile(); cmd.getConfig(cfg);
+    searchCfgFile = sArg.getValue(); priorCfgFile = pArg.getValue(); openingsFile = oArg.getValue(); outputFile = outArg.getValue();
+    flagFile = fArg.getValue(); mode = mdArg.getValue(); numWorkers = wArg.getValue(); uniformVisits = uArg.getValue();
+    maxMoves = mArg.getValue(); reuse = rArg.getValue() != 0; cheapProb = cpArg.getValue(); cheapVisits = cvArg.getValue();
+  }
+  catch(TCLAP::ArgException& e) { cerr << "Error: " << e.error() << " for argument " << e.argId() << endl; return 1; }
+  if(mode != "static" && mode != "dynamic") { cerr << "mode must be static or dynamic" << endl; return 1; }
+  const bool dynamic = mode == "dynamic";
+
+  FlagModel M;
+  if(dynamic) {
+    json j = json::parse(FileUtils::readFile(flagFile));
+    M.names = j["signals"].get<vector<string>>(); M.mean = j["mean"].get<vector<double>>(); M.scale = j["scale"].get<vector<double>>();
+    M.coef = j["coef"].get<vector<double>>(); M.intercept = j["intercept"]; M.threshold = j["threshold"]; M.base = j["base"]; M.ext = j["ext"];
+  }
+
+  Logger logger(&cfg, true);
+  ConfigParser sCfg(searchCfgFile), pCfg(priorCfgFile);
+  SearchParams params = Setup::loadSingleParams(sCfg, Setup::SETUP_FOR_OTHER);
+  params.numThreads = 1; params.maxPlayouts = (int64_t)1 << 50; params.maxTime = 1e20;
+  SearchParams priorParams = Setup::loadSingleParams(pCfg, Setup::SETUP_FOR_GTP);
+  priorParams.numThreads = 1; priorParams.maxVisits = 1; priorParams.maxPlayouts = (int64_t)1 << 50; priorParams.maxTime = 1e20;
+
+  vector<PosSpec> openings;
+  for(const string& line : FileUtils::readFileLines(openingsFile, '\n')) {
+    string l = Global::trim(line); if(l.size() == 0 || l[0] == '#') continue;
+    vector<string> f = Global::split(l, '\t'); testAssert(f.size() >= 3);
+    openings.push_back(PosSpec{f[0], f[1], Global::stringToInt(f[2])});
+  }
+  set<string> done;
+  { std::ifstream in(outputFile); string line; while(std::getline(in, line)) { try { done.insert(json::parse(line)["game"].get<string>()); } catch(...) {} } }
+  vector<int> games;
+  for(int i = 0; i < (int)openings.size(); i++) if(!done.count(openings[i].id)) games.push_back(i);
+  const bool selfplay = cheapProb > 0;
+  if(selfplay && reuse) { cerr << "-cheap-prob > 0 (self-play) requires -reuse 0: full searches clear the tree, cheap ones keep it" << endl; return 1; }
+  logger.write("Games to play: " + Global::intToString((int)games.size()) + " mode " + mode + (selfplay ? " selfplay" : reuse ? " reuse" : " fresh"));
+
+  NNEvaluator* nnEval;
+  {
+    Setup::initializeSession(cfg);
+    nnEval = Setup::initializeNNEvaluator(modelFile, modelFile, "", cfg, logger, seedRand, numWorkers * 2,
+      19, 19, Setup::MaxBatchSizeRequest::requireFromConfig(), true, false, Setup::SETUP_FOR_OTHER);
+  }
+  logger.write("Loaded net " + nnEval->getModelName());
+
+  std::mutex qm, om; size_t next = 0; std::ofstream out(outputFile, std::ios::app);
+  std::atomic<int> nDone(0);
+  auto worker = [&](int wid) {
+    Search* bot = new Search(params, nnEval, &logger, "r" + Global::intToString(wid) + "-" + Global::uint64ToString(seedRand.nextUInt64()));
+    Rand wrand(seedRand.nextUInt64());
+    Search* pb = new Search(priorParams, nnEval, &logger, "p" + Global::intToString(wid) + "-" + Global::uint64ToString(seedRand.nextUInt64()));
+    while(true) {
+      int gi;
+      { std::lock_guard<std::mutex> lock(qm); if(next >= games.size()) break; gi = games[next++]; }
+      const PosSpec& op = openings[gi];
+      try {
+        std::unique_ptr<CompactSgf> sgf = CompactSgf::loadFile(op.sgfPath);
+        Rules rules = sgf->getRulesOrFail();
+        Board board; Player pla; BoardHistory hist;
+        sgf->setupInitialBoardAndHist(rules, board, pla, hist, Search::resolveHistoryModes(params, nnEval));
+        sgf->playMovesAssumeLegal(board, pla, hist, op.turnIdx);
+        bot->setParams(params);
+        bot->setPosition(pla, board, hist);
+        json V0 = json::array(), V1 = json::array(), V2 = json::array(), EX = json::array(), DS = json::array();
+        json WL = json::array(), NV = json::array(), PP = json::array(), PM = json::array(), MV = json::array();  // REGRETSTUDY: Black-persp search/NN value, played-move prior, max prior
+        json NQ = json::array(), NH = json::array(), NS = json::array(), CH = json::array();
+        int consecLow[2] = {0, 0}; int nMoves = 0; bool resigned = false;
+        while(!hist.isGameFinished && nMoves < maxMoves) {
+          // KataGo self-play (play.cpp): a cheap search keeps the tree and drops root noise; a full search clears the tree,
+          // runs 10 visits to set the score-utility centre, then the full search.
+          const bool cheap = selfplay && wrand.nextBool(cheapProb);
+          if(!reuse && !selfplay) bot->setPosition(pla, board, hist);
+          if(selfplay && !cheap) bot->clearSearch();
+          int64_t v0 = bot->getRootVisits();
+          uint64_t q0 = NNEvaluator::tlCacheQueries, h0 = NNEvaluator::tlCacheHits, s0 = NNEvaluator::tlSkipCache;
+          uint64_t pq = 0, ph = 0, ps = 0;
+          SearchParams p = params;
+          bot->studyKeepRootNNOutput = false;
+          if(cheap) {
+            p.maxVisits = cheapVisits; p.rootNoiseEnabled = false; p.rootPolicyTemperature = 1.0; p.rootPolicyTemperatureEarly = 1.0;
+            p.rootFpuLossProp = p.fpuLossProp; p.rootFpuReductionMax = p.fpuReductionMax; p.rootDesiredPerChildVisitsCoeff = 0.0;
+            p.rootNumSymmetriesToSample = 1;
+            bot->setParamsNoClearing(p);
+            bot->runWholeSearch(pla);
+            p = params;
+          }
+          else {
+            if(selfplay) { p.maxVisits = 10; bot->setParamsNoClearing(p); bot->runWholeSearch(pla); p = params; }
+            p.maxVisits = dynamic ? M.base : uniformVisits;
+            bot->setParamsNoClearing(p);
+            bot->runWholeSearch(pla);
+          }
+          int64_t v1 = bot->getRootVisits();
+          int ext = 0; double d = 0;
+          if(dynamic && !cheap) {
+            json snap = snapshot(bot, "b", pla, board, true);
+            uint64_t a = NNEvaluator::tlCacheQueries, b = NNEvaluator::tlCacheHits, c = NNEvaluator::tlSkipCache;
+            pb->setPosition(pla, board, hist);
+            pb->runWholeSearch(pla);
+            pq = NNEvaluator::tlCacheQueries - a; ph = NNEvaluator::tlCacheHits - b; ps = NNEvaluator::tlSkipCache - c;
+            const NNOutput* rnn = pb->getRootNode()->getNNOutput();
+            json prior = policyJson(rnn->policyProbs, board, rnn->nnXLen, rnn->nnYLen);
+            d = flagScore(M, flagSignals(snap, prior));
+            if(d > M.threshold) {
+              ext = 1;
+              p.maxVisits = M.ext;
+              bot->studyKeepRootNNOutput = true;
+              bot->setParamsNoClearing(p);
+              bot->runWholeSearch(pla);
+              bot->studyKeepRootNNOutput = false;
+            }
+          }
+          int64_t v2 = bot->getRootVisits();
+          V0.push_back(v0); V1.push_back(v1); V2.push_back(v2); EX.push_back(ext); DS.push_back(std::round(d * 1000) / 1000);
+          NQ.push_back(NNEvaluator::tlCacheQueries - q0 - pq); NH.push_back(NNEvaluator::tlCacheHits - h0 - ph);
+          NS.push_back(NNEvaluator::tlSkipCache - s0 - ps); CH.push_back(cheap ? 1 : 0);
+          ReportedSearchValues rv = bot->getRootValuesRequireSuccess();
+          double ownWL = pla == P_WHITE ? rv.winLossValue : -rv.winLossValue;
+          int pi = pla == P_BLACK ? 0 : 1;
+          consecLow[pi] = ownWL < -0.90 ? consecLow[pi] + 1 : 0;
+          if(consecLow[pi] >= 3 && nMoves >= 40) { hist.setWinnerByResignation(getOpp(pla)); resigned = true; break; }
+          // self-play chooses the move without LCB (LCB still shapes the policy target)
+          const bool lcbSave = bot->searchParams.useLcbForSelection;
+          if(selfplay) bot->searchParams.useLcbForSelection = false;
+          Loc loc = bot->getChosenMoveLoc();
+          bot->searchParams.useLcbForSelection = lcbSave;
+          if(loc == Board::NULL_LOC || !hist.isLegal(board, loc, pla)) throw StringError("bad move");
+          {
+            const NNOutput* rn = bot->getRootNode()->getNNOutput();
+            double bnn = -(rn->whiteWinProb - rn->whiteLossProb);
+            int pos = NNPos::locToPos(loc, board.x_size, rn->nnXLen, rn->nnYLen);
+            float mx = 0; int psz = NNPos::getPolicySize(rn->nnXLen, rn->nnYLen);
+            for(int q = 0; q < psz; q++) mx = std::max(mx, rn->policyProbs[q]);
+            WL.push_back(std::round(-rv.winLossValue * 1e4) / 1e4); NV.push_back(std::round(bnn * 1e4) / 1e4);
+            MV.push_back(locStr(loc, board));
+            PP.push_back(std::round(std::max(0.0f, rn->policyProbs[pos]) * 1e4) / 1e4); PM.push_back(std::round(mx * 1e4) / 1e4);
+          }
+          bot->makeMove(loc, pla);
+          hist.makeBoardMoveAssumeLegal(board, loc, pla, NULL);
+          pla = getOpp(pla); nMoves++;
+        }
+        if(!hist.isGameFinished) hist.endAndScoreGameNow(board);
+        json r;
+        r["game"] = op.id; r["sgf"] = op.sgfPath; r["turn"] = op.turnIdx; r["mode"] = mode; r["reuse"] = reuse;
+        r["winner"] = hist.winner == P_BLACK ? "B" : hist.winner == P_WHITE ? "W" : "-"; r["resigned"] = resigned;
+        r["moves"] = nMoves; r["v0"] = V0; r["v1"] = V1; r["v2"] = V2; r["ext"] = EX; r["d"] = DS;
+        r["mv"] = MV; r["wl"] = WL; r["nnv"] = NV; r["pp"] = PP; r["pmax"] = PM; r["nq"] = NQ; r["nh"] = NH; r["ns"] = NS; r["cheap"] = CH; r["selfplay"] = selfplay;
+        int nd = ++nDone;
+        { std::lock_guard<std::mutex> lock(om); out << r.dump() << endl; out.flush(); }
+        logger.write(Global::strprintf("game %s done (%d): %d moves", op.id.c_str(), nd, nMoves));
+      } catch(const std::exception& e) {
+        logger.write("ERROR game " + op.id + ": " + e.what());
+      }
+    }
+    delete bot; delete pb;
+  };
+  vector<std::thread> threads;
+  for(int i = 0; i < numWorkers; i++) threads.push_back(std::thread(worker, i));
+  for(auto& t : threads) t.join();
+  logger.write(Global::strprintf("All done. evaluator totals: cache hits %llu, rows processed %llu",
+    (unsigned long long)nnEval->numCacheHits(), (unsigned long long)nnEval->numRowsProcessed()));
+  delete nnEval; NeuralNet::globalCleanup();
+  return 0;
+}

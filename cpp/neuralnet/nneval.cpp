@@ -416,6 +416,10 @@ uint64_t NNEvaluator::numBatchesProcessed() const {
 double NNEvaluator::averageProcessedBatchSize() const {
   return (double)numRowsProcessed() / (double)numBatchesProcessed();
 }
+thread_local uint64_t NNEvaluator::tlCacheQueries = 0;
+thread_local uint64_t NNEvaluator::tlCacheHits = 0;
+thread_local uint64_t NNEvaluator::tlSkipCache = 0;
+
 uint64_t NNEvaluator::numCacheHits() const {
   return m_numCacheHits.load(std::memory_order_relaxed);
 }
@@ -1235,10 +1239,12 @@ void NNEvaluator::evaluate(
 
   bool hadResultWithoutOwnerMap = false;
   shared_ptr<NNOutput> resultWithoutOwnerMap;
+  if(nnCacheTable != NULL && !skipCache) tlCacheQueries++; else tlSkipCache++;
   if(nnCacheTable != NULL && !skipCache && nnCacheTable->get(nnHash,buf.result)) {
     if(!(includeOwnerMap && buf.result->whiteOwnerMap == NULL))
     {
       m_numCacheHits.fetch_add(1, std::memory_order_relaxed);
+      tlCacheHits++;
       buf.hasResult = true;
       return;
     }
